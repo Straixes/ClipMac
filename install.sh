@@ -8,7 +8,7 @@ USER_UID=$(id -u)
 ARCH="$(uname -m)"
 TARGET="${ARCH}-apple-macosx14.0"
 
-echo "🔨 Compilation de ClipMac (Suite tout-en-un — $ARCH)..."
+echo "🔨 Building ClipMac (all-in-one suite — $ARCH)..."
 swiftc -O -swift-version 5 \
     -module-cache-path /tmp/swift-module-cache \
     -target "$TARGET" \
@@ -40,13 +40,13 @@ swiftc -O -swift-version 5 \
     "$PROJECT_DIR/Sources/ClipMac/main.swift" \
     -o /tmp/ClipMac
 
-echo "🎨 Génération de l'icône..."
+echo "🎨 Generating app icon..."
 swift -module-cache-path /tmp/swift-module-cache \
     -target "$TARGET" \
     "$PROJECT_DIR/scripts/generate_icon.swift" \
     "$PROJECT_DIR/Resources/AppIcon.icns"
 
-echo "📦 Mise à jour de $APP_DIR..."
+echo "📦 Installing $APP_DIR..."
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 cp /tmp/ClipMac "$APP_DIR/Contents/MacOS/ClipMac"
 chmod +x "$APP_DIR/Contents/MacOS/ClipMac"
@@ -55,11 +55,11 @@ cp "$PROJECT_DIR/Resources/AppIcon.icns" "$APP_DIR/Contents/Resources/AppIcon.ic
 codesign --force --deep --identifier com.langq.clipmac --sign - "$APP_DIR"
 rm -f /tmp/ClipMac
 
-# Purge l'ancienne empreinte ad-hoc (CDHash) dans TCC pour que macOS accepte le nouveau binaire
+# Reset old ad-hoc TCC signature (CDHash) so macOS accepts the newly compiled binary
 tccutil reset Accessibility com.langq.clipmac 2>/dev/null || true
 tccutil reset ScreenCapture com.langq.clipmac 2>/dev/null || true
 
-echo "🚀 Configuration du lancement automatique (LaunchAgent)..."
+echo "🚀 Setting up LaunchAgent (start at login)..."
 mkdir -p "$HOME/Library/LaunchAgents"
 cat > "$PLIST_PATH" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -91,4 +91,4 @@ pkill -x ClipMac 2>/dev/null || true
 launchctl bootout "gui/$USER_UID/com.langq.clipmac" 2>/dev/null || true
 launchctl bootstrap "gui/$USER_UID" "$PLIST_PATH" 2>/dev/null || launchctl kickstart -k "gui/$USER_UID/com.langq.clipmac"
 
-echo "✅ ClipMac est mis à jour, lancé et actif (Clic barre = Hub • ⌘ + ⇧ + V = Presse-papiers) !"
+echo "✅ ClipMac is installed and running (Click menu bar = Hub • ⌘ + ⇧ + V = Clipboard)!"
