@@ -56,53 +56,217 @@ enum AmbientTimerDuration: Int, CaseIterable, Identifiable {
     }
 }
 
-/// État DSP temps réel lu uniquement depuis le thread audio (zéro allocation, zéro verrou bloquant).
-private final class AmbientDSPState {
-    // Générateur pseudo-aléatoire rapide xorshift64* indépendant par canal (stéréo naturelle)
-    var rngL: UInt64 = 0x9E3779B97F4A7C15
-    var rngR: UInt64 = 0xD1B54A32D192ED03
+// MARK: - Filtre Biquad Direct Form II Transposed (2e ordre, 0 clic, stable à fréquence variable)
 
-    // Intégrateurs bruit brun (stéréo) + passe-bas doux
-    var brownL: Float = 0
-    var brownR: Float = 0
-    var brownLpL: Float = 0
-    var brownLpR: Float = 0
+private struct BiquadFilter {
+    var b0: Float = 1
+    var b1: Float = 0
+    var b2: Float = 0
+    var a1: Float = 0
+    var a2: Float = 0
+    var z1: Float = 0
+    var z2: Float = 0
 
-    // Filtre bruit rose Paul Kellet 7 pôles (stéréo)
-    var p0L: Float = 0; var p1L: Float = 0; var p2L: Float = 0; var p3L: Float = 0; var p4L: Float = 0; var p5L: Float = 0; var p6L: Float = 0
-    var p0R: Float = 0; var p1R: Float = 0; var p2R: Float = 0; var p3R: Float = 0; var p4R: Float = 0; var p5R: Float = 0; var p6R: Float = 0
-    var pinkLpL: Float = 0
-    var pinkLpR: Float = 0
+    mutating func setLowPass(cutoff: Double, q: Double = 0.7071, sampleRate: Double) {
+        let sr = max(8000.0, sampleRate)
+        let fc = max(30.0, min(cutoff, sr * 0.42))
+        let w0 = 2.0 * .pi * fc / sr
+        let cosW = cos(w0)
+        let alpha = sin(w0) / (2.0 * max(0.25, q))
+        let a0 = 1.0 + alpha
+        b0 = Float(((1.0 - cosW) * 0.5) / a0)
+        b1 = Float((1.0 - cosW) / a0)
+        b2 = b0
+        a1 = Float((-2.0 * cosW) / a0)
+        a2 = Float((1.0 - alpha) / a0)
+    }
 
-    // Couche pluie (base + gouttelettes aléatoires panoramiquées)
-    var rainLpL: Float = 0
-    var rainLpR: Float = 0
-    var dropEnvL: Float = 0
-    var dropEnvR: Float = 0
-    var dropLpL: Float = 0
-    var dropLpR: Float = 0
-
-    // Phases LFO lentes pour les vagues de l'océan
-    var wavePhase1: Double = 0
-    var wavePhase2: Double = 1.7
-    var wavePhaseStereo: Double = 0.6
-
-    // Paramètres lissés (anti-clic lors du démarrage, changement de son ou volume)
-    var currentGain: Float = 0
-    var targetGain: Float = 0
-    var mode: Int32 = 0
-    var sampleRate: Double = 44100.0
+    mutating func setHighPass(cutoff: Double, q: Double = 0.7071, sampleRate: Double) {
+        let sr = max(8000.0, sampleRate)
+        let fc = max(20.0, min(cutoff, sr * 0.42))
+        let w0 = 2.0 * .pi * fc / sr
+        let cosW = cos(w0)
+        let alpha = sin(w0) / (2.0 * max(0.25, q))
+        let a0 = 1.0 + alpha
+        b0 = Float(((1.0 + cosW) * 0.5) / a0)
+        b1 = Float((-(1.0 + cosW)) / a0)
+        b2 = b0
+        a1 = Float((-2.0 * cosW) / a0)
+        a2 = Float((1.0 - alpha) / a0)
+    }
 
     @inline(__always)
-    func nextWhite(left: Bool) -> Float {
-        var x = left ? rngL : rngR
+    mutating func process(_ x: Float) -> Float {
+        let y = b0 * x + z1
+        z1 = b1 * x - a1 * y + z2
+        z2 = b2 * x - a2 * y
+        return y
+    }
+
+    mutating func reset() {
+        z1 = 0
+        z2 = 0
+    }
+}
+
+/// Voix de gouttelette d'eau douce (bulle sinusoïdale amortie sans aucun grésillement)
+private struct WaterDropVoice {
+    var active: Bool = false
+    var phase: Double = 0
+    var freq: Double = 900
+    var chirpRate: Double = 1.00004
+    var env: Float = 0
+    var attackProgress: Float = 0
+    var decayFactor: Float = 0.9985
+    var amplitude: Float = 0.03
+    var panL: Float = 0.5
+    var panR: Float = 0.5
+
+    @inline(__always)
+    mutating func trigger(freq: Double, amplitude: Float, pan: Float, sampleRate: Double) {
+        self.active = true
+        self.phase = 0
+        self.freq = freq
+        self.chirpRate = 1.0 + (220.0 / max(8000.0, sampleRate)) * 0.015
+        self.env = 1.0
+        self.attackProgress = 0
+        // Décroissance douce (~28–45 ms)
+        self.decayFactor = Float(exp(-1.0 / (0.032 * max(8000.0, sampleRate))))
+        self.amplitude = amplitude
+        let clampedPan = max(0.15, min(0.85, pan))
+        self.panL = sqrt(1.0 - clampedPan)
+        self.panR = sqrt(clampedPan)
+    }
+
+    @inline(__always)
+    mutating func render(sampleRate: Double) -> (Float, Float) {
+        guard active else { return (0, 0) }
+
+        attackProgress = min(1.0, attackProgress + Float(1.0 / (0.0025 * max(8000.0, sampleRate))))
+        env *= decayFactor
+        if env < 0.001 {
+            active = false
+            return (0, 0)
+        }
+
+        phase += (2.0 * .pi * freq) / max(8000.0, sampleRate)
+        if phase > 2.0 * .pi { phase -= 2.0 * .pi }
+        freq = min(3200.0, freq * chirpRate)
+
+        let s = Float(sin(phase)) * env * attackProgress * amplitude
+        return (s * panL, s * panR)
+    }
+}
+
+/// État DSP temps réel lu uniquement depuis le thread audio (zéro allocation, zéro verrou bloquant).
+private final class AmbientDSPState {
+    // Générateurs pseudo-aléatoires xorshift64* indépendants par canal
+    var rngL: UInt64 = 0x9E3779B97F4A7C15
+    var rngR: UInt64 = 0xD1B54A32D192ED03
+    var rngDrop: UInt64 = 0xA24BAED4963EE407
+
+    // Filtres bruit rose Paul Kellet (stéréo)
+    var p0L: Float = 0; var p1L: Float = 0; var p2L: Float = 0; var p3L: Float = 0; var p4L: Float = 0; var p5L: Float = 0; var p6L: Float = 0
+    var p0R: Float = 0; var p1R: Float = 0; var p2R: Float = 0; var p3R: Float = 0; var p4R: Float = 0; var p5R: Float = 0; var p6R: Float = 0
+
+    // Intégrateurs bruit brun
+    var brownL: Float = 0
+    var brownR: Float = 0
+
+    // Chaînes Biquad 24 dB/oct par mode (suppriment totalement l'effet grésillement / aigus agressifs)
+    var hpL = BiquadFilter(); var hpR = BiquadFilter()
+    var lp1L = BiquadFilter(); var lp1R = BiquadFilter()
+    var lp2L = BiquadFilter(); var lp2R = BiquadFilter()
+
+    // Filtres dédiés à la houle grave de l'océan et à la nappe pluie
+    var oceanDeepL = BiquadFilter(); var oceanDeepR = BiquadFilter()
+    var oceanWashL = BiquadFilter(); var oceanWashR = BiquadFilter()
+
+    // Gouttes d'eau douces (4 voix polyphoniques) + compteur d'espacement naturel
+    var drop0 = WaterDropVoice()
+    var drop1 = WaterDropVoice()
+    var drop2 = WaterDropVoice()
+    var drop3 = WaterDropVoice()
+    var samplesUntilNextDrop: Int = 14000
+
+    // Phases LFO lentes (vagues océan & respiration douce de la pluie)
+    var wavePhase1: Double = 0.0
+    var wavePhase2: Double = 2.1
+    var stereoPhase: Double = 0.4
+    var rainBreathPhase: Double = 0.0
+    var filterUpdateCounter: Int = 0
+
+    // Paramètres lissés
+    var currentGain: Float = 0
+    var targetGain: Float = 0
+    var requestedMode: Int32 = 0
+    var appliedMode: Int32 = -1
+    var sampleRate: Double = 44100.0
+
+    func configureFilters(for mode: Int32, sampleRate sr: Double) {
+        self.sampleRate = sr
+        self.appliedMode = mode
+
+        hpL.reset(); hpR.reset()
+        lp1L.reset(); lp1R.reset()
+        lp2L.reset(); lp2R.reset()
+        oceanDeepL.reset(); oceanDeepR.reset()
+        oceanWashL.reset(); oceanWashR.reset()
+
+        switch mode {
+        case 1: // Bruit brun très chaud et profond (façon « Bruit sombre » Apple, zéro souffle aigu)
+            hpL.setHighPass(cutoff: 38.0, q: 0.7071, sampleRate: sr)
+            hpR.setHighPass(cutoff: 38.0, q: 0.7071, sampleRate: sr)
+            lp1L.setLowPass(cutoff: 290.0, q: 0.7071, sampleRate: sr)
+            lp1R.setLowPass(cutoff: 290.0, q: 0.7071, sampleRate: sr)
+            lp2L.setLowPass(cutoff: 480.0, q: 0.7071, sampleRate: sr)
+            lp2R.setLowPass(cutoff: 480.0, q: 0.7071, sampleRate: sr)
+
+        case 2: // Bruit rose velouté (aigus adoucis au-delà de 1,1 kHz pour un confort longue durée)
+            hpL.setHighPass(cutoff: 55.0, q: 0.7071, sampleRate: sr)
+            hpR.setHighPass(cutoff: 55.0, q: 0.7071, sampleRate: sr)
+            lp1L.setLowPass(cutoff: 1050.0, q: 0.7071, sampleRate: sr)
+            lp1R.setLowPass(cutoff: 1050.0, q: 0.7071, sampleRate: sr)
+            lp2L.setLowPass(cutoff: 1650.0, q: 0.7071, sampleRate: sr)
+            lp2R.setLowPass(cutoff: 1650.0, q: 0.7071, sampleRate: sr)
+
+        case 3: // Océan : houle basse fixe + écume à coupure modulée dynamiquement
+            hpL.setHighPass(cutoff: 42.0, q: 0.7071, sampleRate: sr)
+            hpR.setHighPass(cutoff: 42.0, q: 0.7071, sampleRate: sr)
+            oceanDeepL.setLowPass(cutoff: 220.0, q: 0.7071, sampleRate: sr)
+            oceanDeepR.setLowPass(cutoff: 220.0, q: 0.7071, sampleRate: sr)
+            oceanWashL.setLowPass(cutoff: 360.0, q: 0.65, sampleRate: sr)
+            oceanWashR.setLowPass(cutoff: 360.0, q: 0.65, sampleRate: sr)
+            lp2L.setLowPass(cutoff: 1350.0, q: 0.7071, sampleRate: sr)
+            lp2R.setLowPass(cutoff: 1350.0, q: 0.7071, sampleRate: sr)
+
+        default: // 0 : Pluie douce (nappe chaude filtrée 24 dB/oct + rares gouttelettes sinusoïdales)
+            hpL.setHighPass(cutoff: 130.0, q: 0.7071, sampleRate: sr)
+            hpR.setHighPass(cutoff: 130.0, q: 0.7071, sampleRate: sr)
+            lp1L.setLowPass(cutoff: 1350.0, q: 0.65, sampleRate: sr)
+            lp1R.setLowPass(cutoff: 1350.0, q: 0.65, sampleRate: sr)
+            lp2L.setLowPass(cutoff: 2100.0, q: 0.7071, sampleRate: sr)
+            lp2R.setLowPass(cutoff: 2100.0, q: 0.7071, sampleRate: sr)
+            oceanDeepL.setLowPass(cutoff: 260.0, q: 0.7071, sampleRate: sr)
+            oceanDeepR.setLowPass(cutoff: 260.0, q: 0.7071, sampleRate: sr)
+        }
+    }
+
+    @inline(__always)
+    func nextUnitRandom(_ state: inout UInt64) -> Float {
+        var x = state
         x ^= x >> 12
         x ^= x << 25
         x ^= x >> 27
-        if left { rngL = x } else { rngR = x }
+        state = x
         let mixed = x &* 0x2545F4914F6CDD1D
-        let norm = Float(mixed >> 40) * (1.0 / 16777216.0)
-        return (norm * 2.0) - 1.0
+        return Float(mixed >> 40) * (1.0 / 16777216.0)
+    }
+
+    @inline(__always)
+    func nextWhite(left: Bool) -> Float {
+        let u = left ? nextUnitRandom(&rngL) : nextUnitRandom(&rngR)
+        return (u * 2.0) - 1.0
     }
 
     @inline(__always)
@@ -131,12 +295,35 @@ private final class AmbientDSPState {
     }
 
     @inline(__always)
-    func renderSample() -> (Float, Float) {
-        let wL = nextWhite(left: true)
-        let wR = nextWhite(left: false)
+    private func spawnGentleRaindrop() {
+        let uPitch = Double(nextUnitRandom(&rngDrop))
+        let uAmp = nextUnitRandom(&rngDrop)
+        let uPan = nextUnitRandom(&rngDrop)
+        let freq = 620.0 + uPitch * 980.0
+        let amp: Float = 0.016 + uAmp * 0.022
 
-        // Lissage du gain (~120 ms) pour un fondu totalement dépourvu de clics
-        let coeff: Float = 0.0006
+        if !drop0.active {
+            drop0.trigger(freq: freq, amplitude: amp, pan: uPan, sampleRate: sampleRate)
+        } else if !drop1.active {
+            drop1.trigger(freq: freq, amplitude: amp, pan: uPan, sampleRate: sampleRate)
+        } else if !drop2.active {
+            drop2.trigger(freq: freq, amplitude: amp, pan: uPan, sampleRate: sampleRate)
+        } else if !drop3.active {
+            drop3.trigger(freq: freq, amplitude: amp, pan: uPan, sampleRate: sampleRate)
+        }
+    }
+
+    @inline(__always)
+    func renderSample() -> (Float, Float) {
+        let desired = requestedMode
+        if appliedMode != desired {
+            configureFilters(for: desired, sampleRate: sampleRate)
+            // Petit fondu rapide pour éviter tout clic au changement de mode
+            currentGain *= 0.25
+        }
+
+        // Lissage du gain (~140 ms) pour un démarrage / arrêt sans aucun clic
+        let coeff: Float = 0.00055
         currentGain += (targetGain - currentGain) * coeff
 
         if currentGain < 0.00005 && targetGain == 0 {
@@ -144,80 +331,105 @@ private final class AmbientDSPState {
             return (0, 0)
         }
 
-        let activeMode = mode
+        let wL = nextWhite(left: true)
+        let wR = nextWhite(left: false)
+        // Léger mélange stéréo doux en amont (évite l'effet « sable dans chaque oreille » au casque)
+        let softL = wL * 0.84 + wR * 0.16
+        let softR = wR * 0.84 + wL * 0.16
+
         var outL: Float = 0
         var outR: Float = 0
 
-        switch activeMode {
-        case 1: // Bruit brun profond et chaleureux
-            brownL = (brownL + 0.022 * wL) / 1.022
-            brownR = (brownR + 0.022 * wR) / 1.022
-            brownLpL += 0.14 * (brownL - brownLpL)
-            brownLpR += 0.14 * (brownR - brownLpR)
-            // Léger couplage stéréo pour une sensation enveloppante naturelle
-            outL = (brownLpL * 0.82 + brownLpR * 0.18) * 3.1
-            outR = (brownLpR * 0.82 + brownLpL * 0.18) * 3.1
+        switch appliedMode {
+        case 1: // Bruit brun profond et velouté (24 dB/oct)
+            brownL = (brownL + 0.020 * softL) / 1.020
+            brownR = (brownR + 0.020 * softR) / 1.020
+            let fL = lp2L.process(lp1L.process(hpL.process(brownL)))
+            let fR = lp2R.process(lp1R.process(hpR.process(brownR)))
+            outL = fL * 3.4
+            outR = fR * 3.4
 
-        case 2: // Bruit rose soyeux (adouci dans les aigus)
-            let pkL = nextPink(white: wL, left: true)
-            let pkR = nextPink(white: wR, left: false)
-            pinkLpL += 0.34 * (pkL - pinkLpL)
-            pinkLpR += 0.34 * (pkR - pinkLpR)
-            outL = pinkLpL * 0.95
-            outR = pinkLpR * 0.95
+        case 2: // Bruit rose soyeux et reposant (sans aigus stridents)
+            let pkL = nextPink(white: softL, left: true)
+            let pkR = nextPink(white: softR, left: false)
+            let fL = lp2L.process(lp1L.process(hpL.process(pkL)))
+            let fR = lp2R.process(lp1R.process(hpR.process(pkR)))
+            outL = fL * 1.15
+            outR = fR * 1.15
 
-        case 3: // Océan / Vagues lentes stéréo
+        case 3: // Océan : vagues asymétriques avec balayage réel de la fréquence de coupure
             let dt = 1.0 / max(8000.0, sampleRate)
-            wavePhase1 += dt * 0.115 * 2.0 * .pi
-            wavePhase2 += dt * 0.071 * 2.0 * .pi
-            wavePhaseStereo += dt * 0.043 * 2.0 * .pi
+            wavePhase1 += dt * 0.105 * 2.0 * .pi // ~9.5 s par vague principale
+            wavePhase2 += dt * 0.063 * 2.0 * .pi // ~15.8 s variation naturelle
+            stereoPhase += dt * 0.037 * 2.0 * .pi
             if wavePhase1 > 2.0 * .pi { wavePhase1 -= 2.0 * .pi }
             if wavePhase2 > 2.0 * .pi { wavePhase2 -= 2.0 * .pi }
-            if wavePhaseStereo > 2.0 * .pi { wavePhaseStereo -= 2.0 * .pi }
+            if stereoPhase > 2.0 * .pi { stereoPhase -= 2.0 * .pi }
 
-            let envBase = Float(0.55 + 0.30 * sin(wavePhase1) + 0.15 * sin(wavePhase2))
-            let panShift = Float(0.14 * sin(wavePhaseStereo))
-            let envL = max(0.15, envBase + panShift)
-            let envR = max(0.15, envBase - panShift)
+            // Enveloppe asymétrique réaliste (creux calme puis crête qui déferle doucement)
+            let w1 = 0.5 - 0.5 * cos(wavePhase1)
+            let w2 = 0.5 - 0.5 * cos(wavePhase2)
+            let crest = pow(0.72 * w1 + 0.28 * w2, 1.75)
 
-            brownL = (brownL + 0.028 * wL) / 1.028
-            brownR = (brownR + 0.028 * wR) / 1.028
-            let pkL = nextPink(white: wL, left: true)
-            let pkR = nextPink(white: wR, left: false)
-
-            // Crête d'écume (bruit rose) qui monte quand la vague gonfle + houle grave (bruit brun)
-            let foamGainL = max(0, (envL - 0.45) * 1.1)
-            let foamGainR = max(0, (envR - 0.45) * 1.1)
-            pinkLpL += 0.24 * (pkL - pinkLpL)
-            pinkLpR += 0.24 * (pkR - pinkLpR)
-
-            outL = (brownL * 2.4 * envL) + (pinkLpL * 0.65 * foamGainL)
-            outR = (brownR * 2.4 * envR) + (pinkLpR * 0.65 * foamGainR)
-
-        default: // 0 : Pluie douce (nappe régulière + micro-gouttes stéréo aléatoires)
-            let pkL = nextPink(white: wL, left: true)
-            let pkR = nextPink(white: wR, left: false)
-            brownL = (brownL + 0.03 * wL) / 1.03
-            brownR = (brownR + 0.03 * wR) / 1.03
-
-            rainLpL += 0.28 * (pkL - rainLpL)
-            rainLpR += 0.28 * (pkR - rainLpR)
-
-            // Déclenchement très doux et espacé de gouttelettes stéréo
-            if wL > 0.9965 && dropEnvL < 0.05 {
-                dropEnvL = 0.28 + abs(wR) * 0.35
+            // Met à jour la fréquence du filtre de l'écume toutes les 64 samples (0 artefact)
+            filterUpdateCounter += 1
+            if filterUpdateCounter >= 64 {
+                filterUpdateCounter = 0
+                let panMod = 0.08 * sin(stereoPhase)
+                let cutL = 170.0 + (crest + panMod) * 760.0
+                let cutR = 170.0 + (crest - panMod) * 760.0
+                oceanWashL.setLowPass(cutoff: cutL, q: 0.62, sampleRate: sampleRate)
+                oceanWashR.setLowPass(cutoff: cutR, q: 0.62, sampleRate: sampleRate)
             }
-            if wR > 0.9965 && dropEnvR < 0.05 {
-                dropEnvR = 0.28 + abs(wL) * 0.35
+
+            let pkL = nextPink(white: softL, left: true)
+            let pkR = nextPink(white: softR, left: false)
+            let cleanL = hpL.process(pkL)
+            let cleanR = hpR.process(pkR)
+
+            let deepL = oceanDeepL.process(cleanL)
+            let deepR = oceanDeepR.process(cleanR)
+            let washL = lp2L.process(oceanWashL.process(cleanL))
+            let washR = lp2R.process(oceanWashR.process(cleanR))
+
+            let washEnv = Float(0.22 + 0.78 * crest)
+            let deepEnv = Float(0.55 + 0.45 * w1)
+            outL = (deepL * 1.45 * deepEnv) + (washL * 1.05 * washEnv)
+            outR = (deepR * 1.45 * deepEnv) + (washR * 1.05 * washEnv)
+
+        default: // 0 : Pluie douce (nappe chaude filtrée 24 dB/oct + micro-gouttes résonantes naturelles)
+            let dt = 1.0 / max(8000.0, sampleRate)
+            rainBreathPhase += dt * 0.08 * 2.0 * .pi
+            if rainBreathPhase > 2.0 * .pi { rainBreathPhase -= 2.0 * .pi }
+            let breath = Float(0.92 + 0.08 * sin(rainBreathPhase))
+
+            let pkL = nextPink(white: softL, left: true)
+            let pkR = nextPink(white: softR, left: false)
+
+            // Nappe de pluie adoucie (130 Hz → 1350 Hz) + léger tapis grave lointain
+            let rainL = lp2L.process(lp1L.process(hpL.process(pkL)))
+            let rainR = lp2R.process(lp1R.process(hpR.process(pkR)))
+            let bedL = oceanDeepL.process(pkL)
+            let bedR = oceanDeepR.process(pkR)
+
+            // Gouttelettes espacées naturellement (~2 à 5 par seconde, sans aucun grésillement)
+            samplesUntilNextDrop -= 1
+            if samplesUntilNextDrop <= 0 {
+                spawnGentleRaindrop()
+                let uWait = Double(nextUnitRandom(&rngDrop))
+                // Intervalle aléatoire entre 180 ms et 520 ms
+                samplesUntilNextDrop = Int((0.18 + uWait * 0.34) * sampleRate)
             }
-            dropEnvL *= 0.9935
-            dropEnvR *= 0.9935
 
-            dropLpL += 0.38 * ((wL * dropEnvL) - dropLpL)
-            dropLpR += 0.38 * ((wR * dropEnvR) - dropLpR)
+            let d0 = drop0.render(sampleRate: sampleRate)
+            let d1 = drop1.render(sampleRate: sampleRate)
+            let d2 = drop2.render(sampleRate: sampleRate)
+            let d3 = drop3.render(sampleRate: sampleRate)
+            let dropsL = d0.0 + d1.0 + d2.0 + d3.0
+            let dropsR = d0.1 + d1.1 + d2.1 + d3.1
 
-            outL = (rainLpL * 0.68) + (brownL * 0.95) + (dropLpL * 0.42)
-            outR = (rainLpR * 0.68) + (brownR * 0.95) + (dropLpR * 0.42)
+            outL = (rainL * 0.92 * breath) + (bedL * 0.55) + dropsL
+            outR = (rainR * 0.92 * breath) + (bedR * 0.55) + dropsR
         }
 
         // Saturation douce (tanh) pour éviter tout écrêtage
@@ -242,7 +454,7 @@ final class AmbientSoundManager: ObservableObject {
             let clamped = min(1.0, max(0.02, volume))
             UserDefaults.standard.set(clamped, forKey: "ambientSound.volume")
             if isPlaying {
-                dspState.targetGain = Float(clamped * clamped * 0.68)
+                dspState.targetGain = Float(clamped * clamped * 0.62)
             }
         }
     }
@@ -308,8 +520,8 @@ final class AmbientSoundManager: ObservableObject {
         stopWorkItem = nil
 
         activeSound = sound
-        dspState.mode = sound.modeCode
-        let gain = Float(volume * volume * 0.68)
+        dspState.requestedMode = sound.modeCode
+        let gain = Float(volume * volume * 0.62)
         dspState.targetGain = gain
 
         if isPlaying, let eng = engine, eng.isRunning {
@@ -347,13 +559,13 @@ final class AmbientSoundManager: ObservableObject {
         isPlaying = false
         onStateChanged?()
 
-        // Laisse 180 ms au fondu de sortie pour éviter tout clic audio avant de couper le moteur
+        // Laisse 220 ms au fondu de sortie pour éviter tout clic audio avant de couper le moteur
         let work = DispatchWorkItem { [weak self] in
             guard let self = self, !self.isPlaying else { return }
             self.teardownEngine()
         }
         stopWorkItem = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.22, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.24, execute: work)
     }
 
     func stopImmediately() {
@@ -374,7 +586,7 @@ final class AmbientSoundManager: ObservableObject {
         let eng = AVAudioEngine()
         let outputFormat = eng.outputNode.inputFormat(forBus: 0)
         let sr = outputFormat.sampleRate > 0 ? outputFormat.sampleRate : 44100.0
-        dspState.sampleRate = sr
+        dspState.configureFilters(for: activeSound.modeCode, sampleRate: sr)
 
         guard let stereoFormat = AVAudioFormat(standardFormatWithSampleRate: sr, channels: 2) else {
             return
